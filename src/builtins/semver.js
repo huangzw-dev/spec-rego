@@ -5,10 +5,13 @@ import { RegoNumber } from '../core/number.js';
 
 const RE = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 
+const INT64_MAX = 9223372036854775807n;
 function parse(s) {
   const m = RE.exec(s);
   if (!m) return null;
-  return { core: [BigInt(m[1]), BigInt(m[2]), BigInt(m[3])], pre: m[4] ? m[4].split('.') : null };
+  const core = [BigInt(m[1]), BigInt(m[2]), BigInt(m[3])];
+  if (core.some((n) => n > INT64_MAX)) return null; // OPA parses core into int64
+  return { core, pre: m[4] ? m[4].split('.') : null };
 }
 
 function comparePre(a, b) {
@@ -20,7 +23,7 @@ function comparePre(a, b) {
     if (i >= b.length) return 1;
     const x = a[i], y = b[i];
     const xn = /^\d+$/.test(x), yn = /^\d+$/.test(y);
-    if (xn && yn) { const d = BigInt(x) - BigInt(y); if (d !== 0n) return d < 0n ? -1 : 1; }
+    if (xn && yn) { const cap = (v) => (BigInt(v) > INT64_MAX ? INT64_MAX : BigInt(v)); const d = cap(x) - cap(y); if (d !== 0n) return d < 0n ? -1 : 1; }
     else if (xn) return -1;
     else if (yn) return 1;
     else if (x !== y) return x < y ? -1 : 1;
@@ -37,8 +40,8 @@ defineBuiltin('semver.compare', {
     const a = operandOf('semver.compare', 1, args[0], 'string');
     const b = operandOf('semver.compare', 2, args[1], 'string');
     const pa = parse(a), pb = parse(b);
-    if (!pa) throw builtinError('semver.compare', `invalid semantic version: ${a}`);
-    if (!pb) throw builtinError('semver.compare', `invalid semantic version: ${b}`);
+    if (!pa) throw builtinError('semver.compare', `operand 1: string ${JSON.stringify(a)} is not a valid SemVer`);
+    if (!pb) throw builtinError('semver.compare', `operand 2: string ${JSON.stringify(b)} is not a valid SemVer`);
     for (let i = 0; i < 3; i++) {
       if (pa.core[i] !== pb.core[i]) return new RegoNumber(pa.core[i] < pb.core[i] ? '-1' : '1');
     }
