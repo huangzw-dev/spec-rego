@@ -63,46 +63,48 @@ function b64Encode(bytes, alphabet, pad) {
 }
 
 /**
- * Go's base64 decode: \r and \n are skipped; padded input must be correctly padded, raw input must not be.
- * Returns {bytes} or {error: offset} (Go's CorruptInputError offset in the original string).
+ * Go encoding/base64 decodeQuantum, byte for byte: \r and \n are skipped, padding rules and
+ * CorruptInputError offsets match Go's. Input is the string's UTF-8 bytes, so offsets are byte offsets.
  */
 function b64Decode(text, alphabet, padded) {
-  const vals = [];
-  const offsets = [];
-  let padAt = -1;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === '\r' || ch === '\n') continue;
-    if (ch === '=') {
-      if (!padded || (padAt === -1 && vals.length % 4 < 2)) return { error: i };
-      if (padAt === -1) padAt = i;
-      vals.push(-1);
-      offsets.push(i);
-      continue;
-    }
-    if (padAt !== -1) return { error: padAt };
-    const v = alphabet.indexOf(ch);
-    if (v === -1) return { error: i };
-    vals.push(v);
-    offsets.push(i);
-  }
-  const rem = vals.length % 4;
-  if (padded) {
-    if (rem !== 0) return { error: offsets.length ? offsets[vals.length - rem] : 0 };
-    const pads = vals.filter((v) => v === -1).length;
-    if (pads > 2) return { error: padAt };
-  } else if (rem === 1) {
-    return { error: offsets[vals.length - 1] };
-  }
+  const src = utf8Encode(text);
   const bytes = [];
-  for (let i = 0; i < vals.length; i += 4) {
-    const q = vals.slice(i, i + 4);
-    const n = (q[0] << 18) | ((q[1] ?? 0) << 12) | (((q[2] ?? 0) & 63) << 6) | ((q[3] ?? 0) & 63);
-    bytes.push((n >> 16) & 255);
-    if (q.length > 2 && q[2] !== -1) bytes.push((n >> 8) & 255);
-    if (q.length > 3 && q[3] !== -1) bytes.push(n & 255);
+  let si = 0;
+  while (true) {
+    const dbuf = [0, 0, 0, 0];
+    let dlen = 4;
+    let err = null;
+    let done = false;
+    for (let j = 0; j < 4; j++) {
+      if (si === src.length) {
+        if (j === 0) return { bytes };
+        if (j === 1 || padded) return { error: si - j };
+        dlen = j; done = true; break;
+      }
+      const ch = String.fromCharCode(src[si]);
+      si++;
+      const v = alphabet.indexOf(ch);
+      if (v !== -1) { dbuf[j] = v; continue; }
+      if (ch === '\n' || ch === '\r') { j--; continue; }
+      if (ch !== '=' || !padded) return { error: si - 1 };
+      if (j < 2) return { error: si - 1 };
+      if (j === 2) {
+        while (si < src.length && (src[si] === 10 || src[si] === 13)) si++;
+        if (si === src.length) return { error: src.length };
+        if (src[si] !== 61) return { error: si - 1 };
+        si++;
+      }
+      while (si < src.length && (src[si] === 10 || src[si] === 13)) si++;
+      if (si < src.length) err = si;
+      dlen = j; done = true; break;
+    }
+    const val = (dbuf[0] << 18) | (dbuf[1] << 12) | (dbuf[2] << 6) | dbuf[3];
+    bytes.push((val >> 16) & 255);
+    if (dlen > 2) bytes.push((val >> 8) & 255);
+    if (dlen > 3) bytes.push(val & 255);
+    if (err !== null) return { error: err };
+    if (done && si >= src.length) return { bytes };
   }
-  return { bytes };
 }
 
 function decodeOrThrow(name, text, alphabet, padded) {
@@ -118,10 +120,7 @@ defineBuiltin('base64.decode', {
   fn: (args) => utf8Decode(decodeOrThrow('base64.decode', str('base64.decode', args), STD, true)),
 });
 defineBuiltin('base64.is_valid', {
-  fn: (args) => {
-    const s = str('base64.is_valid', args);
-    return s.length % 4 === 0 && b64Decode(s, STD, true).error === undefined;
-  },
+  fn: (args) => typeof args[0] === 'string' && b64Decode(args[0], STD, true).error === undefined,
 });
 defineBuiltin('base64url.encode', { fn: (args) => b64Encode(utf8Encode(str('base64url.encode', args)), URL, true) });
 defineBuiltin('base64url.encode_no_pad', {
@@ -129,10 +128,14 @@ defineBuiltin('base64url.encode_no_pad', {
 });
 defineBuiltin('base64url.decode', {
   fn: (args) => {
-    const s = str('base64url.decode', args);
-    const padded = b64Decode(s, URL, true);
-    if (padded.error === undefined) return utf8Decode(padded.bytes);
-    return utf8Decode(decodeOrThrow('base64url.decode', s, URL, false));
+    let s = str('base64url.decode', args);
+    if (!s.endsWith('=')) {
+      const rem = utf8Encode(s).length % 4;
+      if (rem === 2) s += '==';
+      else if (rem === 3) s += '=';
+      else if (rem === 1) throw builtinError('base64url.decode', `illegal base64url string: ${s}`);
+    }
+    return utf8Decode(decodeOrThrow('base64url.decode', s, URL, true));
   },
 });
 
@@ -141,27 +144,33 @@ defineBuiltin('hex.encode', {
 });
 defineBuiltin('hex.decode', {
   fn: (args) => {
-    const s = str('hex.decode', args);
+    const src = utf8Encode(str('hex.decode', args));
     const bytes = [];
-    for (let i = 0; i + 1 < s.length; i += 2) {
-      const pair = s.slice(i, i + 2);
-      if (!/^[0-9a-fA-F]{2}$/.test(pair)) {
-        const bad = /[0-9a-fA-F]/.test(pair[0]) ? pair[1] : pair[0];
-        const cp = bad.codePointAt(0);
-        const shown = cp >= 0x20 && cp !== 0x7f ? ` '${bad}'` : '';
-        throw builtinError('hex.decode', `encoding/hex: invalid byte: U+${cp.toString(16).toUpperCase().padStart(4, '0')}${shown}`);
+    const val = (b) => (b >= 48 && b <= 57 ? b - 48 : b >= 97 && b <= 102 ? b - 87 : b >= 65 && b <= 70 ? b - 55 : -1);
+    for (let i = 0; i + 1 < src.length; i += 2) {
+      const a = val(src[i]);
+      const b = val(src[i + 1]);
+      if (a === -1 || b === -1) {
+        const bad = a === -1 ? src[i] : src[i + 1];
+        const shown = bad >= 0x20 && bad !== 0x7f ? ` '${String.fromCharCode(bad)}'` : '';
+        throw builtinError('hex.decode', `encoding/hex: invalid byte: U+${bad.toString(16).toUpperCase().padStart(4, '0')}${shown}`);
       }
-      bytes.push(parseInt(pair, 16));
+      bytes.push((a << 4) | b);
     }
-    if (s.length % 2 === 1) throw builtinError('hex.decode', 'encoding/hex: odd length hex string');
+    if (src.length % 2 === 1) throw builtinError('hex.decode', 'encoding/hex: odd length hex string');
     return utf8Decode(bytes);
   },
 });
 
 // base64UrlDecode(text): the bytes of the base64url `text`, padded or not, or null.
 export function base64UrlDecode(text) {
-  const padded = b64Decode(text, URL, true);
-  if (padded.error === undefined) return padded.bytes;
-  const raw = b64Decode(text, URL, false);
-  return raw.error === undefined ? raw.bytes : null;
+  let s = text;
+  if (!s.endsWith('=')) {
+    const rem = utf8Encode(s).length % 4;
+    if (rem === 2) s += '==';
+    else if (rem === 3) s += '=';
+    else if (rem === 1) return null;
+  }
+  const r = b64Decode(s, URL, true);
+  return r.error === undefined ? r.bytes : null;
 }
